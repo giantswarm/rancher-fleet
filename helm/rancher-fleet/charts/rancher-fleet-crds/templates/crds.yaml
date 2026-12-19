@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: bundledeployments.fleet.cattle.io
 spec:
@@ -281,7 +281,13 @@ spec:
                                 nullable: true
                                 type: string
                               jsonPointers:
-                                description: JSONPointers ignore diffs at a certain JSON path.
+                                description: |-
+                                  JSONPointers ignore diffs at the given JSON pointers, e.g. /spec/replicas.
+                                  Each entry must be a non-empty pointer starting with a slash; a
+                                  Kubernetes-style field path such as spec.replicas addresses nothing and is
+                                  rejected. Escaping is the one the JSON patch library applies, which is
+                                  laxer than RFC 6901: "~0" and "~1" are read as "~" and "/", respectively, and any other
+                                  "~" sequence is left as written.
                                 items:
                                   type: string
                                 nullable: true
@@ -291,7 +297,10 @@ spec:
                                 nullable: true
                                 type: string
                               name:
-                                description: Name is the name of the resource to match.
+                                description: |-
+                                  Name is the name of the resource to match. Resources are matched by exact
+                                  name first and, when the name does not match exactly, by matching it as a
+                                  regular expression, so it must always be a valid Go regular expression.
                                 nullable: true
                                 type: string
                               namespace:
@@ -307,11 +316,24 @@ spec:
                                     * "ignore" to remove the entire resource from checks for modifications.
                                   properties:
                                     op:
-                                      description: Op is usually "remove" or "ignore"
+                                      description: |-
+                                        Op is the operation to perform on the matched resource. It must be one of
+                                        the JSON Patch operations "add", "remove", "replace" and "test", or
+                                        Fleet's own "ignore", which removes the entire resource from checks for
+                                        modifications. The JSON Patch operations "copy" and "move" are not
+                                        supported, because an Operation has no "from" field to encode them with.
+                                        Any other value, including an empty one, makes the whole patch fail to
+                                        apply.
                                       nullable: true
                                       type: string
                                     path:
-                                      description: Path is the JSON path to remove. Not needed if Op is "ignore".
+                                      description: |-
+                                        Path is the JSON pointer the operation applies to, e.g. /spec/replicas.
+                                        It must be a non-empty pointer starting with a slash; a Kubernetes-style
+                                        field path such as spec.replicas addresses nothing and is rejected. It is
+                                        escaped like a JSONPointers entry, which is laxer than RFC 6901. Required
+                                        unless Op is "ignore", which drops the whole resource from the comparison
+                                        and never reads the path.
                                       nullable: true
                                       type: string
                                     value:
@@ -371,6 +393,108 @@ spec:
                         maxHistory:
                           description: MaxHistory limits the maximum number of revisions saved per release by Helm.
                           type: integer
+                        preserveOnReplace:
+                          description: |-
+                            PreserveOnReplace lists fields which are kept from the live object when
+                            an object is replaced, which happens with helm.force or
+                            correctDrift.force. A replace sends the whole object, so fields set on
+                            the server after its creation (e.g. the volumeName of a bound
+                            PersistentVolumeClaim) would otherwise be cleared, which the API server
+                            may reject. A field is only copied when the deployed manifest leaves it
+                            unset, except for a list with a mergeKey (see PreservedPath). Without
+                            helm.force or correctDrift.force, this has no effect. Rules from the
+                            bundle and from matching target customizations are combined, and all
+                            rules matching an object apply, so their paths add up; identical rules
+                            are deduplicated. Changing these rules redeploys the bundle.
+                          items:
+                            description: |-
+                              PreserveOnReplaceRule matches objects and lists the fields to keep from
+                              their live version when they are replaced.
+                            properties:
+                              apiVersion:
+                                description: |-
+                                  APIVersion is the apiVersion of the objects to match, e.g. v1. It must
+                                  equal the apiVersion the chart renders: apps/v1beta1 does not match an
+                                  object rendered as apps/v1.
+                                minLength: 1
+                                type: string
+                              kind:
+                                description: Kind is the kind of the objects to match, e.g. PersistentVolumeClaim.
+                                minLength: 1
+                                type: string
+                              name:
+                                description: |-
+                                  Name is the name of the objects to match, exactly. It takes precedence
+                                  over NameRegex: if both are set, NameRegex is ignored. Empty, with no
+                                  NameRegex, matches any name.
+                                type: string
+                              nameRegex:
+                                description: |-
+                                  NameRegex is an unanchored Go regular expression matching the names of
+                                  the objects to match. As it is unanchored, pvc-1 also matches my-pvc-10:
+                                  use ^pvc-1$, or Name, to match one name only. It is ignored, and not
+                                  validated, if Name is set.
+                                type: string
+                              namespace:
+                                description: |-
+                                  Namespace is the namespace of the objects to match, exactly. Empty
+                                  matches any namespace.
+                                type: string
+                              paths:
+                                description: Paths are the fields to keep from the live object.
+                                items:
+                                  description: |-
+                                    PreservedPath is a field kept from the live object when an object is
+                                    replaced.
+                                  properties:
+                                    mergeKey:
+                                      description: |-
+                                        MergeKey, if set, merges a list of objects instead of copying it only
+                                        when unset: live items whose MergeKey field has a value not found in the
+                                        deployed list are appended to it. It only applies to lists of objects:
+                                        live items which are not objects are not merged, although a live list
+                                        is still copied whole when the deployed object leaves it unset. As long
+                                        as the rule exists, an item removed from the manifest is added back from
+                                        the live object on every replace.
+                                        E.g. with path /spec/volumes and mergeKey name, a manifest with volumes
+                                        [{name: b, ...}] and a live object with volumes [{name: z}, {name: b},
+                                        {name: a}] are replaced with volumes [{name: b, ...}, {name: z},
+                                        {name: a}]: the manifest's items come first and win, then the live items
+                                        whose name the manifest lacks, in live order.
+                                      type: string
+                                    path:
+                                      description: |-
+                                        Path is a JSON pointer (RFC 6901) to the field, e.g. /spec/volumeName.
+                                        A "[key]" token indicates that Fleet should iterate over the items of a
+                                        list, pairing each item of the manifest (object to be deployed) with the
+                                        live item, based on both having the same value of the key field. E.g.
+                                        /spec/containers/[name]/volumeMounts pairs containers by name and
+                                        preserves the volumeMounts of each pair. A "[key]" token must follow a
+                                        field and be followed by one, so lists of lists cannot be
+                                        addressed, and neither can a field whose name starts with "[" and ends
+                                        with "]". The live value is copied when the deployed object leaves the
+                                        field unset or null, unless MergeKey is set. Helm always sets some
+                                        annotations and labels, e.g. meta.helm.sh/release-name, so
+                                        /metadata/annotations and /metadata/labels are never unset: use
+                                        /metadata/annotations/<key> to keep one annotation. Paths below
+                                        /status, /apiVersion, /kind, /metadata/name, /metadata/namespace,
+                                        /metadata/uid, /metadata/resourceVersion, /metadata/generation,
+                                        /metadata/creationTimestamp, /metadata/deletionTimestamp and
+                                        /metadata/managedFields are not allowed.
+                                      minLength: 2
+                                      type: string
+                                  required:
+                                    - path
+                                  type: object
+                                minItems: 1
+                                type: array
+                            required:
+                              - apiVersion
+                              - kind
+                              - paths
+                            type: object
+                          nullable: true
+                          type: array
                         releaseName:
                           description: |-
                             ReleaseName sets a custom release name to deploy the chart as. If
@@ -664,7 +788,13 @@ spec:
                                 nullable: true
                                 type: string
                               jsonPointers:
-                                description: JSONPointers ignore diffs at a certain JSON path.
+                                description: |-
+                                  JSONPointers ignore diffs at the given JSON pointers, e.g. /spec/replicas.
+                                  Each entry must be a non-empty pointer starting with a slash; a
+                                  Kubernetes-style field path such as spec.replicas addresses nothing and is
+                                  rejected. Escaping is the one the JSON patch library applies, which is
+                                  laxer than RFC 6901: "~0" and "~1" are read as "~" and "/", respectively, and any other
+                                  "~" sequence is left as written.
                                 items:
                                   type: string
                                 nullable: true
@@ -674,7 +804,10 @@ spec:
                                 nullable: true
                                 type: string
                               name:
-                                description: Name is the name of the resource to match.
+                                description: |-
+                                  Name is the name of the resource to match. Resources are matched by exact
+                                  name first and, when the name does not match exactly, by matching it as a
+                                  regular expression, so it must always be a valid Go regular expression.
                                 nullable: true
                                 type: string
                               namespace:
@@ -690,11 +823,24 @@ spec:
                                     * "ignore" to remove the entire resource from checks for modifications.
                                   properties:
                                     op:
-                                      description: Op is usually "remove" or "ignore"
+                                      description: |-
+                                        Op is the operation to perform on the matched resource. It must be one of
+                                        the JSON Patch operations "add", "remove", "replace" and "test", or
+                                        Fleet's own "ignore", which removes the entire resource from checks for
+                                        modifications. The JSON Patch operations "copy" and "move" are not
+                                        supported, because an Operation has no "from" field to encode them with.
+                                        Any other value, including an empty one, makes the whole patch fail to
+                                        apply.
                                       nullable: true
                                       type: string
                                     path:
-                                      description: Path is the JSON path to remove. Not needed if Op is "ignore".
+                                      description: |-
+                                        Path is the JSON pointer the operation applies to, e.g. /spec/replicas.
+                                        It must be a non-empty pointer starting with a slash; a Kubernetes-style
+                                        field path such as spec.replicas addresses nothing and is rejected. It is
+                                        escaped like a JSONPointers entry, which is laxer than RFC 6901. Required
+                                        unless Op is "ignore", which drops the whole resource from the comparison
+                                        and never reads the path.
                                       nullable: true
                                       type: string
                                     value:
@@ -754,6 +900,108 @@ spec:
                         maxHistory:
                           description: MaxHistory limits the maximum number of revisions saved per release by Helm.
                           type: integer
+                        preserveOnReplace:
+                          description: |-
+                            PreserveOnReplace lists fields which are kept from the live object when
+                            an object is replaced, which happens with helm.force or
+                            correctDrift.force. A replace sends the whole object, so fields set on
+                            the server after its creation (e.g. the volumeName of a bound
+                            PersistentVolumeClaim) would otherwise be cleared, which the API server
+                            may reject. A field is only copied when the deployed manifest leaves it
+                            unset, except for a list with a mergeKey (see PreservedPath). Without
+                            helm.force or correctDrift.force, this has no effect. Rules from the
+                            bundle and from matching target customizations are combined, and all
+                            rules matching an object apply, so their paths add up; identical rules
+                            are deduplicated. Changing these rules redeploys the bundle.
+                          items:
+                            description: |-
+                              PreserveOnReplaceRule matches objects and lists the fields to keep from
+                              their live version when they are replaced.
+                            properties:
+                              apiVersion:
+                                description: |-
+                                  APIVersion is the apiVersion of the objects to match, e.g. v1. It must
+                                  equal the apiVersion the chart renders: apps/v1beta1 does not match an
+                                  object rendered as apps/v1.
+                                minLength: 1
+                                type: string
+                              kind:
+                                description: Kind is the kind of the objects to match, e.g. PersistentVolumeClaim.
+                                minLength: 1
+                                type: string
+                              name:
+                                description: |-
+                                  Name is the name of the objects to match, exactly. It takes precedence
+                                  over NameRegex: if both are set, NameRegex is ignored. Empty, with no
+                                  NameRegex, matches any name.
+                                type: string
+                              nameRegex:
+                                description: |-
+                                  NameRegex is an unanchored Go regular expression matching the names of
+                                  the objects to match. As it is unanchored, pvc-1 also matches my-pvc-10:
+                                  use ^pvc-1$, or Name, to match one name only. It is ignored, and not
+                                  validated, if Name is set.
+                                type: string
+                              namespace:
+                                description: |-
+                                  Namespace is the namespace of the objects to match, exactly. Empty
+                                  matches any namespace.
+                                type: string
+                              paths:
+                                description: Paths are the fields to keep from the live object.
+                                items:
+                                  description: |-
+                                    PreservedPath is a field kept from the live object when an object is
+                                    replaced.
+                                  properties:
+                                    mergeKey:
+                                      description: |-
+                                        MergeKey, if set, merges a list of objects instead of copying it only
+                                        when unset: live items whose MergeKey field has a value not found in the
+                                        deployed list are appended to it. It only applies to lists of objects:
+                                        live items which are not objects are not merged, although a live list
+                                        is still copied whole when the deployed object leaves it unset. As long
+                                        as the rule exists, an item removed from the manifest is added back from
+                                        the live object on every replace.
+                                        E.g. with path /spec/volumes and mergeKey name, a manifest with volumes
+                                        [{name: b, ...}] and a live object with volumes [{name: z}, {name: b},
+                                        {name: a}] are replaced with volumes [{name: b, ...}, {name: z},
+                                        {name: a}]: the manifest's items come first and win, then the live items
+                                        whose name the manifest lacks, in live order.
+                                      type: string
+                                    path:
+                                      description: |-
+                                        Path is a JSON pointer (RFC 6901) to the field, e.g. /spec/volumeName.
+                                        A "[key]" token indicates that Fleet should iterate over the items of a
+                                        list, pairing each item of the manifest (object to be deployed) with the
+                                        live item, based on both having the same value of the key field. E.g.
+                                        /spec/containers/[name]/volumeMounts pairs containers by name and
+                                        preserves the volumeMounts of each pair. A "[key]" token must follow a
+                                        field and be followed by one, so lists of lists cannot be
+                                        addressed, and neither can a field whose name starts with "[" and ends
+                                        with "]". The live value is copied when the deployed object leaves the
+                                        field unset or null, unless MergeKey is set. Helm always sets some
+                                        annotations and labels, e.g. meta.helm.sh/release-name, so
+                                        /metadata/annotations and /metadata/labels are never unset: use
+                                        /metadata/annotations/<key> to keep one annotation. Paths below
+                                        /status, /apiVersion, /kind, /metadata/name, /metadata/namespace,
+                                        /metadata/uid, /metadata/resourceVersion, /metadata/generation,
+                                        /metadata/creationTimestamp, /metadata/deletionTimestamp and
+                                        /metadata/managedFields are not allowed.
+                                      minLength: 2
+                                      type: string
+                                  required:
+                                    - path
+                                  type: object
+                                minItems: 1
+                                type: array
+                            required:
+                              - apiVersion
+                              - kind
+                              - paths
+                            type: object
+                          nullable: true
+                          type: array
                         releaseName:
                           description: |-
                             ReleaseName sets a custom release name to deploy the chart as. If
@@ -1151,7 +1399,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: bundlenamespacemappings.fleet.cattle.io
 spec:
@@ -1291,7 +1539,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: bundles.fleet.cattle.io
 spec:
@@ -1513,7 +1761,13 @@ spec:
                             nullable: true
                             type: string
                           jsonPointers:
-                            description: JSONPointers ignore diffs at a certain JSON path.
+                            description: |-
+                              JSONPointers ignore diffs at the given JSON pointers, e.g. /spec/replicas.
+                              Each entry must be a non-empty pointer starting with a slash; a
+                              Kubernetes-style field path such as spec.replicas addresses nothing and is
+                              rejected. Escaping is the one the JSON patch library applies, which is
+                              laxer than RFC 6901: "~0" and "~1" are read as "~" and "/", respectively, and any other
+                              "~" sequence is left as written.
                             items:
                               type: string
                             nullable: true
@@ -1523,7 +1777,10 @@ spec:
                             nullable: true
                             type: string
                           name:
-                            description: Name is the name of the resource to match.
+                            description: |-
+                              Name is the name of the resource to match. Resources are matched by exact
+                              name first and, when the name does not match exactly, by matching it as a
+                              regular expression, so it must always be a valid Go regular expression.
                             nullable: true
                             type: string
                           namespace:
@@ -1539,11 +1796,24 @@ spec:
                                 * "ignore" to remove the entire resource from checks for modifications.
                               properties:
                                 op:
-                                  description: Op is usually "remove" or "ignore"
+                                  description: |-
+                                    Op is the operation to perform on the matched resource. It must be one of
+                                    the JSON Patch operations "add", "remove", "replace" and "test", or
+                                    Fleet's own "ignore", which removes the entire resource from checks for
+                                    modifications. The JSON Patch operations "copy" and "move" are not
+                                    supported, because an Operation has no "from" field to encode them with.
+                                    Any other value, including an empty one, makes the whole patch fail to
+                                    apply.
                                   nullable: true
                                   type: string
                                 path:
-                                  description: Path is the JSON path to remove. Not needed if Op is "ignore".
+                                  description: |-
+                                    Path is the JSON pointer the operation applies to, e.g. /spec/replicas.
+                                    It must be a non-empty pointer starting with a slash; a Kubernetes-style
+                                    field path such as spec.replicas addresses nothing and is rejected. It is
+                                    escaped like a JSONPointers entry, which is laxer than RFC 6901. Required
+                                    unless Op is "ignore", which drops the whole resource from the comparison
+                                    and never reads the path.
                                   nullable: true
                                   type: string
                                 value:
@@ -1603,6 +1873,108 @@ spec:
                     maxHistory:
                       description: MaxHistory limits the maximum number of revisions saved per release by Helm.
                       type: integer
+                    preserveOnReplace:
+                      description: |-
+                        PreserveOnReplace lists fields which are kept from the live object when
+                        an object is replaced, which happens with helm.force or
+                        correctDrift.force. A replace sends the whole object, so fields set on
+                        the server after its creation (e.g. the volumeName of a bound
+                        PersistentVolumeClaim) would otherwise be cleared, which the API server
+                        may reject. A field is only copied when the deployed manifest leaves it
+                        unset, except for a list with a mergeKey (see PreservedPath). Without
+                        helm.force or correctDrift.force, this has no effect. Rules from the
+                        bundle and from matching target customizations are combined, and all
+                        rules matching an object apply, so their paths add up; identical rules
+                        are deduplicated. Changing these rules redeploys the bundle.
+                      items:
+                        description: |-
+                          PreserveOnReplaceRule matches objects and lists the fields to keep from
+                          their live version when they are replaced.
+                        properties:
+                          apiVersion:
+                            description: |-
+                              APIVersion is the apiVersion of the objects to match, e.g. v1. It must
+                              equal the apiVersion the chart renders: apps/v1beta1 does not match an
+                              object rendered as apps/v1.
+                            minLength: 1
+                            type: string
+                          kind:
+                            description: Kind is the kind of the objects to match, e.g. PersistentVolumeClaim.
+                            minLength: 1
+                            type: string
+                          name:
+                            description: |-
+                              Name is the name of the objects to match, exactly. It takes precedence
+                              over NameRegex: if both are set, NameRegex is ignored. Empty, with no
+                              NameRegex, matches any name.
+                            type: string
+                          nameRegex:
+                            description: |-
+                              NameRegex is an unanchored Go regular expression matching the names of
+                              the objects to match. As it is unanchored, pvc-1 also matches my-pvc-10:
+                              use ^pvc-1$, or Name, to match one name only. It is ignored, and not
+                              validated, if Name is set.
+                            type: string
+                          namespace:
+                            description: |-
+                              Namespace is the namespace of the objects to match, exactly. Empty
+                              matches any namespace.
+                            type: string
+                          paths:
+                            description: Paths are the fields to keep from the live object.
+                            items:
+                              description: |-
+                                PreservedPath is a field kept from the live object when an object is
+                                replaced.
+                              properties:
+                                mergeKey:
+                                  description: |-
+                                    MergeKey, if set, merges a list of objects instead of copying it only
+                                    when unset: live items whose MergeKey field has a value not found in the
+                                    deployed list are appended to it. It only applies to lists of objects:
+                                    live items which are not objects are not merged, although a live list
+                                    is still copied whole when the deployed object leaves it unset. As long
+                                    as the rule exists, an item removed from the manifest is added back from
+                                    the live object on every replace.
+                                    E.g. with path /spec/volumes and mergeKey name, a manifest with volumes
+                                    [{name: b, ...}] and a live object with volumes [{name: z}, {name: b},
+                                    {name: a}] are replaced with volumes [{name: b, ...}, {name: z},
+                                    {name: a}]: the manifest's items come first and win, then the live items
+                                    whose name the manifest lacks, in live order.
+                                  type: string
+                                path:
+                                  description: |-
+                                    Path is a JSON pointer (RFC 6901) to the field, e.g. /spec/volumeName.
+                                    A "[key]" token indicates that Fleet should iterate over the items of a
+                                    list, pairing each item of the manifest (object to be deployed) with the
+                                    live item, based on both having the same value of the key field. E.g.
+                                    /spec/containers/[name]/volumeMounts pairs containers by name and
+                                    preserves the volumeMounts of each pair. A "[key]" token must follow a
+                                    field and be followed by one, so lists of lists cannot be
+                                    addressed, and neither can a field whose name starts with "[" and ends
+                                    with "]". The live value is copied when the deployed object leaves the
+                                    field unset or null, unless MergeKey is set. Helm always sets some
+                                    annotations and labels, e.g. meta.helm.sh/release-name, so
+                                    /metadata/annotations and /metadata/labels are never unset: use
+                                    /metadata/annotations/<key> to keep one annotation. Paths below
+                                    /status, /apiVersion, /kind, /metadata/name, /metadata/namespace,
+                                    /metadata/uid, /metadata/resourceVersion, /metadata/generation,
+                                    /metadata/creationTimestamp, /metadata/deletionTimestamp and
+                                    /metadata/managedFields are not allowed.
+                                  minLength: 2
+                                  type: string
+                              required:
+                                - path
+                              type: object
+                            minItems: 1
+                            type: array
+                        required:
+                          - apiVersion
+                          - kind
+                          - paths
+                        type: object
+                      nullable: true
+                      type: array
                     releaseName:
                       description: |-
                         ReleaseName sets a custom release name to deploy the chart as. If
@@ -2326,7 +2698,13 @@ spec:
                                   nullable: true
                                   type: string
                                 jsonPointers:
-                                  description: JSONPointers ignore diffs at a certain JSON path.
+                                  description: |-
+                                    JSONPointers ignore diffs at the given JSON pointers, e.g. /spec/replicas.
+                                    Each entry must be a non-empty pointer starting with a slash; a
+                                    Kubernetes-style field path such as spec.replicas addresses nothing and is
+                                    rejected. Escaping is the one the JSON patch library applies, which is
+                                    laxer than RFC 6901: "~0" and "~1" are read as "~" and "/", respectively, and any other
+                                    "~" sequence is left as written.
                                   items:
                                     type: string
                                   nullable: true
@@ -2336,7 +2714,10 @@ spec:
                                   nullable: true
                                   type: string
                                 name:
-                                  description: Name is the name of the resource to match.
+                                  description: |-
+                                    Name is the name of the resource to match. Resources are matched by exact
+                                    name first and, when the name does not match exactly, by matching it as a
+                                    regular expression, so it must always be a valid Go regular expression.
                                   nullable: true
                                   type: string
                                 namespace:
@@ -2352,11 +2733,24 @@ spec:
                                       * "ignore" to remove the entire resource from checks for modifications.
                                     properties:
                                       op:
-                                        description: Op is usually "remove" or "ignore"
+                                        description: |-
+                                          Op is the operation to perform on the matched resource. It must be one of
+                                          the JSON Patch operations "add", "remove", "replace" and "test", or
+                                          Fleet's own "ignore", which removes the entire resource from checks for
+                                          modifications. The JSON Patch operations "copy" and "move" are not
+                                          supported, because an Operation has no "from" field to encode them with.
+                                          Any other value, including an empty one, makes the whole patch fail to
+                                          apply.
                                         nullable: true
                                         type: string
                                       path:
-                                        description: Path is the JSON path to remove. Not needed if Op is "ignore".
+                                        description: |-
+                                          Path is the JSON pointer the operation applies to, e.g. /spec/replicas.
+                                          It must be a non-empty pointer starting with a slash; a Kubernetes-style
+                                          field path such as spec.replicas addresses nothing and is rejected. It is
+                                          escaped like a JSONPointers entry, which is laxer than RFC 6901. Required
+                                          unless Op is "ignore", which drops the whole resource from the comparison
+                                          and never reads the path.
                                         nullable: true
                                         type: string
                                       value:
@@ -2419,6 +2813,108 @@ spec:
                           maxHistory:
                             description: MaxHistory limits the maximum number of revisions saved per release by Helm.
                             type: integer
+                          preserveOnReplace:
+                            description: |-
+                              PreserveOnReplace lists fields which are kept from the live object when
+                              an object is replaced, which happens with helm.force or
+                              correctDrift.force. A replace sends the whole object, so fields set on
+                              the server after its creation (e.g. the volumeName of a bound
+                              PersistentVolumeClaim) would otherwise be cleared, which the API server
+                              may reject. A field is only copied when the deployed manifest leaves it
+                              unset, except for a list with a mergeKey (see PreservedPath). Without
+                              helm.force or correctDrift.force, this has no effect. Rules from the
+                              bundle and from matching target customizations are combined, and all
+                              rules matching an object apply, so their paths add up; identical rules
+                              are deduplicated. Changing these rules redeploys the bundle.
+                            items:
+                              description: |-
+                                PreserveOnReplaceRule matches objects and lists the fields to keep from
+                                their live version when they are replaced.
+                              properties:
+                                apiVersion:
+                                  description: |-
+                                    APIVersion is the apiVersion of the objects to match, e.g. v1. It must
+                                    equal the apiVersion the chart renders: apps/v1beta1 does not match an
+                                    object rendered as apps/v1.
+                                  minLength: 1
+                                  type: string
+                                kind:
+                                  description: Kind is the kind of the objects to match, e.g. PersistentVolumeClaim.
+                                  minLength: 1
+                                  type: string
+                                name:
+                                  description: |-
+                                    Name is the name of the objects to match, exactly. It takes precedence
+                                    over NameRegex: if both are set, NameRegex is ignored. Empty, with no
+                                    NameRegex, matches any name.
+                                  type: string
+                                nameRegex:
+                                  description: |-
+                                    NameRegex is an unanchored Go regular expression matching the names of
+                                    the objects to match. As it is unanchored, pvc-1 also matches my-pvc-10:
+                                    use ^pvc-1$, or Name, to match one name only. It is ignored, and not
+                                    validated, if Name is set.
+                                  type: string
+                                namespace:
+                                  description: |-
+                                    Namespace is the namespace of the objects to match, exactly. Empty
+                                    matches any namespace.
+                                  type: string
+                                paths:
+                                  description: Paths are the fields to keep from the live object.
+                                  items:
+                                    description: |-
+                                      PreservedPath is a field kept from the live object when an object is
+                                      replaced.
+                                    properties:
+                                      mergeKey:
+                                        description: |-
+                                          MergeKey, if set, merges a list of objects instead of copying it only
+                                          when unset: live items whose MergeKey field has a value not found in the
+                                          deployed list are appended to it. It only applies to lists of objects:
+                                          live items which are not objects are not merged, although a live list
+                                          is still copied whole when the deployed object leaves it unset. As long
+                                          as the rule exists, an item removed from the manifest is added back from
+                                          the live object on every replace.
+                                          E.g. with path /spec/volumes and mergeKey name, a manifest with volumes
+                                          [{name: b, ...}] and a live object with volumes [{name: z}, {name: b},
+                                          {name: a}] are replaced with volumes [{name: b, ...}, {name: z},
+                                          {name: a}]: the manifest's items come first and win, then the live items
+                                          whose name the manifest lacks, in live order.
+                                        type: string
+                                      path:
+                                        description: |-
+                                          Path is a JSON pointer (RFC 6901) to the field, e.g. /spec/volumeName.
+                                          A "[key]" token indicates that Fleet should iterate over the items of a
+                                          list, pairing each item of the manifest (object to be deployed) with the
+                                          live item, based on both having the same value of the key field. E.g.
+                                          /spec/containers/[name]/volumeMounts pairs containers by name and
+                                          preserves the volumeMounts of each pair. A "[key]" token must follow a
+                                          field and be followed by one, so lists of lists cannot be
+                                          addressed, and neither can a field whose name starts with "[" and ends
+                                          with "]". The live value is copied when the deployed object leaves the
+                                          field unset or null, unless MergeKey is set. Helm always sets some
+                                          annotations and labels, e.g. meta.helm.sh/release-name, so
+                                          /metadata/annotations and /metadata/labels are never unset: use
+                                          /metadata/annotations/<key> to keep one annotation. Paths below
+                                          /status, /apiVersion, /kind, /metadata/name, /metadata/namespace,
+                                          /metadata/uid, /metadata/resourceVersion, /metadata/generation,
+                                          /metadata/creationTimestamp, /metadata/deletionTimestamp and
+                                          /metadata/managedFields are not allowed.
+                                        minLength: 2
+                                        type: string
+                                    required:
+                                      - path
+                                    type: object
+                                  minItems: 1
+                                  type: array
+                              required:
+                                - apiVersion
+                                - kind
+                                - paths
+                              type: object
+                            nullable: true
+                            type: array
                           releaseName:
                             description: |-
                               ReleaseName sets a custom release name to deploy the chart as. If
@@ -3075,7 +3571,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: clustergroups.fleet.cattle.io
 spec:
@@ -3431,7 +3927,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: clusterregistrations.fleet.cattle.io
 spec:
@@ -3519,7 +4015,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: clusterregistrationtokens.fleet.cattle.io
 spec:
@@ -3592,7 +4088,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: clusters.fleet.cattle.io
 spec:
@@ -4547,7 +5043,9 @@ spec:
                             description: Selects a key of a ConfigMap.
                             properties:
                               key:
-                                description: The key to select.
+                                description: |-
+                                  The key to select from the ConfigMap's Data field.
+                                  Keys in the BinaryData field are not currently propagated to container env vars.
                                 type: string
                               name:
                                 default: ""
@@ -4880,6 +5378,10 @@ spec:
                       type: string
                     namespace:
                       description: Namespace is the namespace of the agent deployment, e.g. "cattle-fleet-system".
+                      nullable: true
+                      type: string
+                    version:
+                      description: Version is the agent's version as reported by the running agent binary.
                       nullable: true
                       type: string
                   type: object
@@ -5229,7 +5731,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: contents.fleet.cattle.io
 spec:
@@ -5293,7 +5795,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: gitreporestrictions.fleet.cattle.io
 spec:
@@ -5433,7 +5935,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: gitrepos.fleet.cattle.io
 spec:
@@ -6156,7 +6658,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: helmops.fleet.cattle.io
 spec:
@@ -6382,7 +6884,13 @@ spec:
                             nullable: true
                             type: string
                           jsonPointers:
-                            description: JSONPointers ignore diffs at a certain JSON path.
+                            description: |-
+                              JSONPointers ignore diffs at the given JSON pointers, e.g. /spec/replicas.
+                              Each entry must be a non-empty pointer starting with a slash; a
+                              Kubernetes-style field path such as spec.replicas addresses nothing and is
+                              rejected. Escaping is the one the JSON patch library applies, which is
+                              laxer than RFC 6901: "~0" and "~1" are read as "~" and "/", respectively, and any other
+                              "~" sequence is left as written.
                             items:
                               type: string
                             nullable: true
@@ -6392,7 +6900,10 @@ spec:
                             nullable: true
                             type: string
                           name:
-                            description: Name is the name of the resource to match.
+                            description: |-
+                              Name is the name of the resource to match. Resources are matched by exact
+                              name first and, when the name does not match exactly, by matching it as a
+                              regular expression, so it must always be a valid Go regular expression.
                             nullable: true
                             type: string
                           namespace:
@@ -6408,11 +6919,24 @@ spec:
                                 * "ignore" to remove the entire resource from checks for modifications.
                               properties:
                                 op:
-                                  description: Op is usually "remove" or "ignore"
+                                  description: |-
+                                    Op is the operation to perform on the matched resource. It must be one of
+                                    the JSON Patch operations "add", "remove", "replace" and "test", or
+                                    Fleet's own "ignore", which removes the entire resource from checks for
+                                    modifications. The JSON Patch operations "copy" and "move" are not
+                                    supported, because an Operation has no "from" field to encode them with.
+                                    Any other value, including an empty one, makes the whole patch fail to
+                                    apply.
                                   nullable: true
                                   type: string
                                 path:
-                                  description: Path is the JSON path to remove. Not needed if Op is "ignore".
+                                  description: |-
+                                    Path is the JSON pointer the operation applies to, e.g. /spec/replicas.
+                                    It must be a non-empty pointer starting with a slash; a Kubernetes-style
+                                    field path such as spec.replicas addresses nothing and is rejected. It is
+                                    escaped like a JSONPointers entry, which is laxer than RFC 6901. Required
+                                    unless Op is "ignore", which drops the whole resource from the comparison
+                                    and never reads the path.
                                   nullable: true
                                   type: string
                                 value:
@@ -6472,6 +6996,108 @@ spec:
                     maxHistory:
                       description: MaxHistory limits the maximum number of revisions saved per release by Helm.
                       type: integer
+                    preserveOnReplace:
+                      description: |-
+                        PreserveOnReplace lists fields which are kept from the live object when
+                        an object is replaced, which happens with helm.force or
+                        correctDrift.force. A replace sends the whole object, so fields set on
+                        the server after its creation (e.g. the volumeName of a bound
+                        PersistentVolumeClaim) would otherwise be cleared, which the API server
+                        may reject. A field is only copied when the deployed manifest leaves it
+                        unset, except for a list with a mergeKey (see PreservedPath). Without
+                        helm.force or correctDrift.force, this has no effect. Rules from the
+                        bundle and from matching target customizations are combined, and all
+                        rules matching an object apply, so their paths add up; identical rules
+                        are deduplicated. Changing these rules redeploys the bundle.
+                      items:
+                        description: |-
+                          PreserveOnReplaceRule matches objects and lists the fields to keep from
+                          their live version when they are replaced.
+                        properties:
+                          apiVersion:
+                            description: |-
+                              APIVersion is the apiVersion of the objects to match, e.g. v1. It must
+                              equal the apiVersion the chart renders: apps/v1beta1 does not match an
+                              object rendered as apps/v1.
+                            minLength: 1
+                            type: string
+                          kind:
+                            description: Kind is the kind of the objects to match, e.g. PersistentVolumeClaim.
+                            minLength: 1
+                            type: string
+                          name:
+                            description: |-
+                              Name is the name of the objects to match, exactly. It takes precedence
+                              over NameRegex: if both are set, NameRegex is ignored. Empty, with no
+                              NameRegex, matches any name.
+                            type: string
+                          nameRegex:
+                            description: |-
+                              NameRegex is an unanchored Go regular expression matching the names of
+                              the objects to match. As it is unanchored, pvc-1 also matches my-pvc-10:
+                              use ^pvc-1$, or Name, to match one name only. It is ignored, and not
+                              validated, if Name is set.
+                            type: string
+                          namespace:
+                            description: |-
+                              Namespace is the namespace of the objects to match, exactly. Empty
+                              matches any namespace.
+                            type: string
+                          paths:
+                            description: Paths are the fields to keep from the live object.
+                            items:
+                              description: |-
+                                PreservedPath is a field kept from the live object when an object is
+                                replaced.
+                              properties:
+                                mergeKey:
+                                  description: |-
+                                    MergeKey, if set, merges a list of objects instead of copying it only
+                                    when unset: live items whose MergeKey field has a value not found in the
+                                    deployed list are appended to it. It only applies to lists of objects:
+                                    live items which are not objects are not merged, although a live list
+                                    is still copied whole when the deployed object leaves it unset. As long
+                                    as the rule exists, an item removed from the manifest is added back from
+                                    the live object on every replace.
+                                    E.g. with path /spec/volumes and mergeKey name, a manifest with volumes
+                                    [{name: b, ...}] and a live object with volumes [{name: z}, {name: b},
+                                    {name: a}] are replaced with volumes [{name: b, ...}, {name: z},
+                                    {name: a}]: the manifest's items come first and win, then the live items
+                                    whose name the manifest lacks, in live order.
+                                  type: string
+                                path:
+                                  description: |-
+                                    Path is a JSON pointer (RFC 6901) to the field, e.g. /spec/volumeName.
+                                    A "[key]" token indicates that Fleet should iterate over the items of a
+                                    list, pairing each item of the manifest (object to be deployed) with the
+                                    live item, based on both having the same value of the key field. E.g.
+                                    /spec/containers/[name]/volumeMounts pairs containers by name and
+                                    preserves the volumeMounts of each pair. A "[key]" token must follow a
+                                    field and be followed by one, so lists of lists cannot be
+                                    addressed, and neither can a field whose name starts with "[" and ends
+                                    with "]". The live value is copied when the deployed object leaves the
+                                    field unset or null, unless MergeKey is set. Helm always sets some
+                                    annotations and labels, e.g. meta.helm.sh/release-name, so
+                                    /metadata/annotations and /metadata/labels are never unset: use
+                                    /metadata/annotations/<key> to keep one annotation. Paths below
+                                    /status, /apiVersion, /kind, /metadata/name, /metadata/namespace,
+                                    /metadata/uid, /metadata/resourceVersion, /metadata/generation,
+                                    /metadata/creationTimestamp, /metadata/deletionTimestamp and
+                                    /metadata/managedFields are not allowed.
+                                  minLength: 2
+                                  type: string
+                              required:
+                                - path
+                              type: object
+                            minItems: 1
+                            type: array
+                        required:
+                          - apiVersion
+                          - kind
+                          - paths
+                        type: object
+                      nullable: true
+                      type: array
                     releaseName:
                       description: |-
                         ReleaseName sets a custom release name to deploy the chart as. If
@@ -7220,7 +7846,13 @@ spec:
                                   nullable: true
                                   type: string
                                 jsonPointers:
-                                  description: JSONPointers ignore diffs at a certain JSON path.
+                                  description: |-
+                                    JSONPointers ignore diffs at the given JSON pointers, e.g. /spec/replicas.
+                                    Each entry must be a non-empty pointer starting with a slash; a
+                                    Kubernetes-style field path such as spec.replicas addresses nothing and is
+                                    rejected. Escaping is the one the JSON patch library applies, which is
+                                    laxer than RFC 6901: "~0" and "~1" are read as "~" and "/", respectively, and any other
+                                    "~" sequence is left as written.
                                   items:
                                     type: string
                                   nullable: true
@@ -7230,7 +7862,10 @@ spec:
                                   nullable: true
                                   type: string
                                 name:
-                                  description: Name is the name of the resource to match.
+                                  description: |-
+                                    Name is the name of the resource to match. Resources are matched by exact
+                                    name first and, when the name does not match exactly, by matching it as a
+                                    regular expression, so it must always be a valid Go regular expression.
                                   nullable: true
                                   type: string
                                 namespace:
@@ -7246,11 +7881,24 @@ spec:
                                       * "ignore" to remove the entire resource from checks for modifications.
                                     properties:
                                       op:
-                                        description: Op is usually "remove" or "ignore"
+                                        description: |-
+                                          Op is the operation to perform on the matched resource. It must be one of
+                                          the JSON Patch operations "add", "remove", "replace" and "test", or
+                                          Fleet's own "ignore", which removes the entire resource from checks for
+                                          modifications. The JSON Patch operations "copy" and "move" are not
+                                          supported, because an Operation has no "from" field to encode them with.
+                                          Any other value, including an empty one, makes the whole patch fail to
+                                          apply.
                                         nullable: true
                                         type: string
                                       path:
-                                        description: Path is the JSON path to remove. Not needed if Op is "ignore".
+                                        description: |-
+                                          Path is the JSON pointer the operation applies to, e.g. /spec/replicas.
+                                          It must be a non-empty pointer starting with a slash; a Kubernetes-style
+                                          field path such as spec.replicas addresses nothing and is rejected. It is
+                                          escaped like a JSONPointers entry, which is laxer than RFC 6901. Required
+                                          unless Op is "ignore", which drops the whole resource from the comparison
+                                          and never reads the path.
                                         nullable: true
                                         type: string
                                       value:
@@ -7313,6 +7961,108 @@ spec:
                           maxHistory:
                             description: MaxHistory limits the maximum number of revisions saved per release by Helm.
                             type: integer
+                          preserveOnReplace:
+                            description: |-
+                              PreserveOnReplace lists fields which are kept from the live object when
+                              an object is replaced, which happens with helm.force or
+                              correctDrift.force. A replace sends the whole object, so fields set on
+                              the server after its creation (e.g. the volumeName of a bound
+                              PersistentVolumeClaim) would otherwise be cleared, which the API server
+                              may reject. A field is only copied when the deployed manifest leaves it
+                              unset, except for a list with a mergeKey (see PreservedPath). Without
+                              helm.force or correctDrift.force, this has no effect. Rules from the
+                              bundle and from matching target customizations are combined, and all
+                              rules matching an object apply, so their paths add up; identical rules
+                              are deduplicated. Changing these rules redeploys the bundle.
+                            items:
+                              description: |-
+                                PreserveOnReplaceRule matches objects and lists the fields to keep from
+                                their live version when they are replaced.
+                              properties:
+                                apiVersion:
+                                  description: |-
+                                    APIVersion is the apiVersion of the objects to match, e.g. v1. It must
+                                    equal the apiVersion the chart renders: apps/v1beta1 does not match an
+                                    object rendered as apps/v1.
+                                  minLength: 1
+                                  type: string
+                                kind:
+                                  description: Kind is the kind of the objects to match, e.g. PersistentVolumeClaim.
+                                  minLength: 1
+                                  type: string
+                                name:
+                                  description: |-
+                                    Name is the name of the objects to match, exactly. It takes precedence
+                                    over NameRegex: if both are set, NameRegex is ignored. Empty, with no
+                                    NameRegex, matches any name.
+                                  type: string
+                                nameRegex:
+                                  description: |-
+                                    NameRegex is an unanchored Go regular expression matching the names of
+                                    the objects to match. As it is unanchored, pvc-1 also matches my-pvc-10:
+                                    use ^pvc-1$, or Name, to match one name only. It is ignored, and not
+                                    validated, if Name is set.
+                                  type: string
+                                namespace:
+                                  description: |-
+                                    Namespace is the namespace of the objects to match, exactly. Empty
+                                    matches any namespace.
+                                  type: string
+                                paths:
+                                  description: Paths are the fields to keep from the live object.
+                                  items:
+                                    description: |-
+                                      PreservedPath is a field kept from the live object when an object is
+                                      replaced.
+                                    properties:
+                                      mergeKey:
+                                        description: |-
+                                          MergeKey, if set, merges a list of objects instead of copying it only
+                                          when unset: live items whose MergeKey field has a value not found in the
+                                          deployed list are appended to it. It only applies to lists of objects:
+                                          live items which are not objects are not merged, although a live list
+                                          is still copied whole when the deployed object leaves it unset. As long
+                                          as the rule exists, an item removed from the manifest is added back from
+                                          the live object on every replace.
+                                          E.g. with path /spec/volumes and mergeKey name, a manifest with volumes
+                                          [{name: b, ...}] and a live object with volumes [{name: z}, {name: b},
+                                          {name: a}] are replaced with volumes [{name: b, ...}, {name: z},
+                                          {name: a}]: the manifest's items come first and win, then the live items
+                                          whose name the manifest lacks, in live order.
+                                        type: string
+                                      path:
+                                        description: |-
+                                          Path is a JSON pointer (RFC 6901) to the field, e.g. /spec/volumeName.
+                                          A "[key]" token indicates that Fleet should iterate over the items of a
+                                          list, pairing each item of the manifest (object to be deployed) with the
+                                          live item, based on both having the same value of the key field. E.g.
+                                          /spec/containers/[name]/volumeMounts pairs containers by name and
+                                          preserves the volumeMounts of each pair. A "[key]" token must follow a
+                                          field and be followed by one, so lists of lists cannot be
+                                          addressed, and neither can a field whose name starts with "[" and ends
+                                          with "]". The live value is copied when the deployed object leaves the
+                                          field unset or null, unless MergeKey is set. Helm always sets some
+                                          annotations and labels, e.g. meta.helm.sh/release-name, so
+                                          /metadata/annotations and /metadata/labels are never unset: use
+                                          /metadata/annotations/<key> to keep one annotation. Paths below
+                                          /status, /apiVersion, /kind, /metadata/name, /metadata/namespace,
+                                          /metadata/uid, /metadata/resourceVersion, /metadata/generation,
+                                          /metadata/creationTimestamp, /metadata/deletionTimestamp and
+                                          /metadata/managedFields are not allowed.
+                                        minLength: 2
+                                        type: string
+                                    required:
+                                      - path
+                                    type: object
+                                  minItems: 1
+                                  type: array
+                              required:
+                                - apiVersion
+                                - kind
+                                - paths
+                              type: object
+                            nullable: true
+                            type: array
                           releaseName:
                             description: |-
                               ReleaseName sets a custom release name to deploy the chart as. If
@@ -7913,7 +8663,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: imagescans.fleet.cattle.io
 spec:
@@ -8102,7 +8852,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: policies.fleet.cattle.io
 spec:
@@ -8142,6 +8892,47 @@ spec:
                 through other means (ValidatingAdmissionPolicy, Kyverno, etc.) can
                 set this to true.
               type: boolean
+            allowedDownstreamResources:
+              description: |-
+                AllowedDownstreamResources lists the Secrets and ConfigMaps that GitRepo,
+                HelmOp, and Bundle resources may copy to downstream clusters through
+                downstreamResources. The Fleet controller reads those objects with its
+                own credentials, so whoever creates the resource needs no access to them.
+                This list decides which of them may be copied.
+
+                If non-empty, every Secret and ConfigMap in downstreamResources must
+                match an entry. If empty, none may be copied when RequireServiceAccount
+                is true, and all may be copied otherwise.
+              items:
+                description: |-
+                  AllowedDownstreamResource allows Secrets or ConfigMaps to be copied to
+                  downstream clusters, either by exact name or by name pattern.
+                properties:
+                  kind:
+                    description: Kind is the kind of the allowed objects.
+                    enum:
+                      - Secret
+                      - ConfigMap
+                    type: string
+                  name:
+                    description: Name allows the object with exactly this name.
+                    minLength: 1
+                    type: string
+                  namePattern:
+                    description: |-
+                      NamePattern is a regex pattern that allows every object whose name
+                      matches it. The pattern is anchored as ^(?:<pattern>)$, so explicit ^ and
+                      $ anchors are not required.
+                    minLength: 1
+                    type: string
+                required:
+                  - kind
+                type: object
+                x-kubernetes-validations:
+                  - message: exactly one of name or namePattern must be set
+                    rule: has(self.name) != has(self.namePattern)
+              nullable: true
+              type: array
             allowedServiceAccounts:
               description: |-
                 AllowedServiceAccounts lists service accounts that may be used.
@@ -8251,7 +9042,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.21.0
+    controller-gen.kubebuilder.io/version: v0.22.0
     helm.sh/resource-policy: keep
   name: schedules.fleet.cattle.io
 spec:

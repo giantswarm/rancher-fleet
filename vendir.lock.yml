@@ -2,10 +2,10 @@ apiVersion: vendir.k14s.io/v1alpha1
 directories:
 - contents:
   - git:
-      commitTitle: Update go toolchain directive to v1.26.10 [SECURITY] (#5984)...
-      sha: 2137e669ebec4d397262df1149edb65bceaa4466
+      commitTitle: Update dependency go to v1.27.5 (#6220)...
+      sha: d67bf8ae3d02d218ba2e425e53e32f1a7ec46285
       tags:
-      - pkg/helmvalues/v0.16.3
+      - pkg/helmvalues/v0.17.1
     path: fleet
   path: vendor
 - contents:
